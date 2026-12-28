@@ -18,9 +18,12 @@ import {
   Download,
   ChevronRight,
   AlertCircle,
+  Map as MapIcon,
+  ExternalLink,
 } from 'lucide-react';
 import ThemeMoonSwitch from './components/ThemeMoonSwitch.jsx';
 import WeatherScene3D from './components/WeatherScene3D.jsx';
+import GoogleMapLocationPicker from './components/GoogleMapLocationPicker.jsx';
 import {
   AirQualityCard,
   CloudLayersCard,
@@ -41,12 +44,13 @@ import {
   getWeatherLabel,
   resolveWeatherScene,
 } from './utils/weatherCodes.js';
-import { smartFetchWeather, smartGeocode } from './utils/liveClientApi.js';
+import { smartFetchWeather, smartGeocode, smartReverseGeocode } from './utils/liveClientApi.js';
 
 const STORAGE_THEME = 'tejs_weather_theme';
 const STORAGE_UNIT = 'tejs_weather_unit';
 const STORAGE_SAVED = 'tejs_weather_saved';
 const STORAGE_ACTIVE = 'tejs_weather_active';
+const STORAGE_EXACT_SET = 'tejs_weather_exact_set';
 
 function loadJson(key, fallback) {
   try {
@@ -71,6 +75,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('overview');
   const [sceneMode, setSceneMode] = useState('auto');
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
+  const [mapPickerOpen, setMapPickerOpen] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
@@ -121,6 +126,7 @@ export default function App() {
       } else if (e.key === 'Escape') {
         setSearchOpen(false);
         setAiDrawerOpen(false);
+        setMapPickerOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -182,44 +188,81 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [searchQuery]);
 
-  const handleSelectLocation = (loc) => {
-    setSelectedLoc({
+  const handleSelectLocation = useCallback((loc, markExact = true) => {
+    const next = {
       name: loc.name,
       admin1: loc.admin1 || '',
       country: loc.country || '',
-      latitude: loc.latitude,
-      longitude: loc.longitude,
-    });
+      formattedAddress: loc.formattedAddress || '',
+      latitude: Number(loc.latitude),
+      longitude: Number(loc.longitude),
+    };
+    setSelectedLoc(next);
+    if (markExact) {
+      try {
+        localStorage.setItem(STORAGE_EXACT_SET, '1');
+      } catch {
+        // ignore
+      }
+    }
     setSearchQuery('');
     setSearchResults([]);
     setSearchOpen(false);
     setSceneMode('auto');
-  };
+    setError('');
+  }, []);
 
-  const handleLocateMe = () => {
+  const handleLocateMe = useCallback((silent = false) => {
     if (!navigator.geolocation) {
-      setError('Location services are not supported in this browser.');
+      if (!silent) setError('Location services are not supported in this browser. Use the Google Maps picker instead.');
       return;
     }
     setLocating(true);
     navigator.geolocation.getCurrentPosition(
-      (pos) => {
+      async (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        let place = null;
+        try {
+          place = await smartReverseGeocode(lat, lng);
+        } catch {
+          place = null;
+        }
         setLocating(false);
-        handleSelectLocation({
-          name: 'Current Location',
-          admin1: '',
-          country: `${pos.coords.latitude.toFixed(2)}°, ${pos.coords.longitude.toFixed(2)}°`,
-          latitude: pos.coords.latitude,
-          longitude: pos.coords.longitude,
-        });
+        handleSelectLocation(
+          {
+            name: place?.name || 'My Exact Location',
+            admin1: place?.admin1 || '',
+            country: place?.country || `${Math.abs(lat).toFixed(3)}°${lat >= 0 ? 'N' : 'S'}, ${Math.abs(lng).toFixed(3)}°${lng >= 0 ? 'E' : 'W'}`,
+            formattedAddress: place?.formattedAddress || '',
+            latitude: lat,
+            longitude: lng,
+          },
+          true
+        );
       },
       () => {
         setLocating(false);
-        setError('Unable to access your GPS location. Please allow location permission or search manually.');
+        if (!silent) {
+          setError('Unable to access exact GPS location. Allow location permission or tap "Google Maps" to drop your pin.');
+        }
       },
-      { timeout: 9000 }
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
     );
-  };
+  }, [handleSelectLocation]);
+
+  // Auto-detect exact GPS location once on first visit if user has never picked a location
+  useEffect(() => {
+    let alreadySet = false;
+    try {
+      alreadySet = localStorage.getItem(STORAGE_EXACT_SET) === '1';
+    } catch {
+      alreadySet = false;
+    }
+    if (!alreadySet) {
+      handleLocateMe(true);
+    }
+  }, [handleLocateMe]);
 
   const isSaved = useMemo(
     () =>
@@ -264,6 +307,12 @@ export default function App() {
   const activeLocation = weather?.location || selectedLoc;
   const aqiMeta = getAqiMeta(airQuality.usAqi);
   const uvMeta = getUvMeta(current.uvIndex);
+  const latVal = Number(activeLocation.latitude || 0);
+  const lonVal = Number(activeLocation.longitude || 0);
+  const coordsLabel = `${Math.abs(latVal).toFixed(4)}°${latVal >= 0 ? 'N' : 'S'}, ${Math.abs(lonVal).toFixed(4)}°${lonVal >= 0 ? 'E' : 'W'}`;
+  const googleMapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+    `${latVal.toFixed(6)},${lonVal.toFixed(6)}`
+  )}`;
 
   const activeScene =
     sceneMode === 'auto'
@@ -290,9 +339,38 @@ export default function App() {
               {formatLocalDateTime(activeLocation.timezone)}
             </p>
             <p className="location-coords mono">
-              {Number(activeLocation.latitude).toFixed(3)}°N, {Number(activeLocation.longitude).toFixed(3)}°E
+              {coordsLabel}
               {activeLocation.elevation != null ? ` · Elev ${Math.round(activeLocation.elevation)} m` : ''}
+              {' · '}
+              <a
+                href={googleMapsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ color: 'inherit', textDecoration: 'underline', display: 'inline-flex', alignItems: 'center', gap: 3 }}
+              >
+                Google Maps <ExternalLink size={10} />
+              </a>
             </p>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+              <button
+                id="open-map-picker-hero"
+                type="button"
+                className="mono-btn is-sm"
+                onClick={() => setMapPickerOpen(true)}
+              >
+                <MapIcon size={13} />
+                <span>Pick Exact Location on Map</span>
+              </button>
+              <button
+                type="button"
+                className="mono-btn is-sm"
+                onClick={() => handleLocateMe(false)}
+                disabled={locating}
+              >
+                <LocateFixed size={13} className={locating ? 'skeleton-pulse' : ''} />
+                <span>{locating ? 'Locating...' : 'Detect GPS'}</span>
+              </button>
+            </div>
           </div>
           <button
             type="button"
@@ -452,12 +530,23 @@ export default function App() {
           </div>
 
           <button
+            id="open-map-picker-btn"
+            type="button"
+            className="mono-btn is-icon"
+            onClick={() => setMapPickerOpen(true)}
+            title="Pick exact location on Google Maps"
+            aria-label="Pick exact location on Google Maps"
+          >
+            <MapIcon size={17} />
+          </button>
+
+          <button
             id="gps-locate-btn"
             type="button"
             className="mono-btn is-icon"
-            onClick={handleLocateMe}
-            title="Use GPS location"
-            aria-label="Use GPS location"
+            onClick={() => handleLocateMe(false)}
+            title="Detect exact GPS location"
+            aria-label="Detect exact GPS location"
           >
             <LocateFixed size={17} className={locating ? 'skeleton-pulse' : ''} />
           </button>
@@ -663,6 +752,19 @@ export default function App() {
 
       {/* AI Drawer */}
       {aiDrawerOpen && <AiAgentPanel weather={weather} onClose={() => setAiDrawerOpen(false)} />}
+
+      {/* Google Maps Exact Location Picker Modal */}
+      {mapPickerOpen && (
+        <GoogleMapLocationPicker
+          initialLocation={activeLocation}
+          theme={theme}
+          onClose={() => setMapPickerOpen(false)}
+          onSelect={(loc) => {
+            handleSelectLocation(loc, true);
+            setMapPickerOpen(false);
+          }}
+        />
+      )}
 
       {/* Mobile Bottom App Bar */}
       <nav className="mobile-bottom-nav" aria-label="Mobile navigation">

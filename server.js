@@ -6,6 +6,11 @@ import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+try {
+  process.loadEnvFile?.(path.join(__dirname, '.env'));
+} catch (err) {
+  if (err?.code !== 'ENOENT') throw err;
+}
 
 const app = express();
 const PORT = Number(process.env.PORT || 8080);
@@ -152,6 +157,113 @@ app.get('/api/geocode', async (req, res) => {
       results: [],
     });
   }
+});
+
+// Reverse geocoding endpoint (Google Geocoding API v4 server proxy with Photon fallback)
+function parseGoogleAddress(result, lat, lon) {
+  const comps = result?.addressComponents || [];
+  const pick = (...types) => {
+    const found = comps.find((c) => types.some((t) => (c.types || []).includes(t)));
+    return found?.longText || found?.shortText || '';
+  };
+  const locality =
+    pick('sublocality_level_1', 'sublocality', 'neighborhood') ||
+    pick('locality') ||
+    pick('administrative_area_level_3', 'administrative_area_level_2');
+  const city = pick('locality') || pick('administrative_area_level_2');
+  const state = pick('administrative_area_level_1');
+  const country = pick('country');
+  const postcode = pick('postal_code');
+  const name = locality || city || state || `${Number(lat).toFixed(4)}, ${Number(lon).toFixed(4)}`;
+  const admin1 = [city && city !== name ? city : '', state]
+    .filter((v, i, arr) => v && arr.indexOf(v) === i)
+    .join(', ');
+  return {
+    name,
+    admin1,
+    country,
+    postcode,
+    formattedAddress: result?.formattedAddress || [name, admin1, country].filter(Boolean).join(', '),
+    latitude: Number(lat),
+    longitude: Number(lon),
+    placeId: result?.placeId || '',
+    provider: 'google-maps',
+  };
+}
+
+app.get('/api/reverse-geocode', async (req, res) => {
+  const lat = Number(req.query.lat);
+  const lon = Number(req.query.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+    return res.status(400).json({ error: 'Valid lat and lon parameters are required.' });
+  }
+  const cacheKey = `rgeo:${lat.toFixed(4)},${lon.toFixed(4)}`;
+  const cached = getCache(cacheKey);
+  if (cached) return res.json(cached);
+
+  // Primary: Google Maps Geocoding API v4 (Server Key)
+  const gKey = process.env.GOOGLE_MAPS_API_KEY;
+  if (gKey) {
+    try {
+      const gUrl = `https://geocode.googleapis.com/v4/geocode/location?location.latitude=${encodeURIComponent(
+        lat
+      )}&location.longitude=${encodeURIComponent(lon)}`;
+      const gData = await fetchJson(
+        gUrl,
+        {
+          headers: {
+            'X-Goog-Api-Key': gKey,
+            'X-Goog-FieldMask': 'results.placeId,results.formattedAddress,results.addressComponents,results.types',
+            'X-Goog-Maps-Solution-ID': 'gmp_git_agentskills_v1',
+          },
+        },
+        7000
+      );
+      if (Array.isArray(gData?.results) && gData.results.length > 0) {
+        const payload = parseGoogleAddress(gData.results[0], lat, lon);
+        setCache(cacheKey, payload, 30 * 60_000);
+        return res.json(payload);
+      }
+    } catch {
+      // Gracefully fall through to Photon reverse geocoding
+    }
+  }
+
+  // Fallback: Photon OSM reverse geocoder
+  try {
+    const pData = await fetchJson(
+      `https://photon.komoot.io/reverse?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&limit=1`,
+      {},
+      7000
+    );
+    const p = pData?.features?.[0]?.properties;
+    if (p) {
+      const primary = p.locality || p.city || p.town || p.village || p.name || p.district || p.county;
+      const area = p.district && p.district !== primary ? p.district : p.county && p.county !== primary ? p.county : '';
+      const admin1 = [p.city && p.city !== primary ? p.city : '', area, p.state || '']
+        .filter((v, i, arr) => v && arr.indexOf(v) === i)
+        .slice(0, 2)
+        .join(', ');
+      const parts = [p.name && p.name !== primary ? p.name : '', p.street, p.locality, p.city, p.district, p.state, p.postcode, p.country]
+        .filter((v, i, arr) => v && arr.indexOf(v) === i);
+      const payload = {
+        name: primary || `${lat.toFixed(4)}, ${lon.toFixed(4)}`,
+        admin1,
+        country: p.country || '',
+        postcode: p.postcode || '',
+        formattedAddress: parts.join(', '),
+        latitude: lat,
+        longitude: lon,
+        provider: 'photon',
+      };
+      setCache(cacheKey, payload, 30 * 60_000);
+      return res.json(payload);
+    }
+  } catch {
+    // ignore
+  }
+
+  res.status(404).json({ error: 'Unable to resolve exact address for these coordinates.' });
 });
 
 // Reverse lookup helper for coordinates

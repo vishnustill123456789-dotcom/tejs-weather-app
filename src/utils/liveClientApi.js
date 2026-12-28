@@ -71,25 +71,95 @@ async function fetchJsonWithTimeout(url, timeoutMs = 8500) {
   }
 }
 
-export async function geocodeDirect(q) {
-  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
-    q
-  )}&count=8&language=en&format=json`;
-  const data = await fetchJsonWithTimeout(url);
+function parsePhotonFeature(feat) {
+  const p = feat?.properties || {};
+  const [lon, lat] = feat?.geometry?.coordinates || [];
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  const primaryName = p.locality || p.city || p.town || p.village || p.name || p.district || p.county;
+  const area = p.district && p.district !== primaryName ? p.district : p.county && p.county !== primaryName ? p.county : '';
+  const state = p.state || '';
+  const country = p.country || '';
+  const admin1 = [p.city && p.city !== primaryName ? p.city : '', area, state]
+    .filter((v, idx, arr) => v && arr.indexOf(v) === idx)
+    .slice(0, 2)
+    .join(', ');
+  const parts = [p.name && p.name !== primaryName ? p.name : '', p.street, p.locality, p.city, p.district, p.state, p.postcode, p.country]
+    .filter((v, idx, arr) => v && arr.indexOf(v) === idx);
   return {
-    results: (data.results || []).map((r) => ({
-      id: `${r.id || `${r.latitude},${r.longitude}`}`,
-      name: r.name,
-      country: r.country || '',
-      countryCode: r.country_code || '',
-      admin1: r.admin1 || '',
-      latitude: r.latitude,
-      longitude: r.longitude,
-      timezone: r.timezone || 'auto',
-      elevation: r.elevation ?? null,
-      population: r.population ?? null,
-    })),
+    id: `ph-${p.osm_id || `${lat.toFixed(4)},${lon.toFixed(4)}`}`,
+    name: primaryName || `${lat.toFixed(3)}, ${lon.toFixed(3)}`,
+    admin1,
+    country,
+    postcode: p.postcode || '',
+    formattedAddress: parts.join(', '),
+    latitude: lat,
+    longitude: lon,
+    timezone: 'auto',
+    elevation: null,
   };
+}
+
+export async function reverseGeocodeDirect(lat, lon) {
+  try {
+    const data = await fetchJsonWithTimeout(
+      `https://photon.komoot.io/reverse?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&limit=1`,
+      7000
+    );
+    const feat = data?.features?.[0];
+    if (feat) {
+      const parsed = parsePhotonFeature(feat);
+      if (parsed) return { ...parsed, latitude: Number(lat), longitude: Number(lon), provider: 'photon' };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export async function geocodeDirect(q) {
+  const [omRes, phRes] = await Promise.allSettled([
+    fetchJsonWithTimeout(
+      `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
+        q
+      )}&count=6&language=en&format=json`
+    ),
+    fetchJsonWithTimeout(
+      `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=5&lang=en`,
+      7000
+    ),
+  ]);
+
+  const results = [];
+  const pushUnique = (item) => {
+    if (!item) return;
+    const dup = results.some(
+      (r) => Math.abs(r.latitude - item.latitude) < 0.03 && Math.abs(r.longitude - item.longitude) < 0.03
+    );
+    if (!dup) results.push(item);
+  };
+
+  // Prefer Photon matches first when query looks like a specific street/area/village
+  if (phRes.status === 'fulfilled' && Array.isArray(phRes.value?.features)) {
+    for (const f of phRes.value.features) pushUnique(parsePhotonFeature(f));
+  }
+  if (omRes.status === 'fulfilled' && Array.isArray(omRes.value?.results)) {
+    for (const r of omRes.value.results) {
+      pushUnique({
+        id: `om-${r.id || `${r.latitude},${r.longitude}`}`,
+        name: r.name,
+        country: r.country || '',
+        countryCode: r.country_code || '',
+        admin1: r.admin1 || '',
+        latitude: r.latitude,
+        longitude: r.longitude,
+        timezone: r.timezone || 'auto',
+        elevation: r.elevation ?? null,
+        population: r.population ?? null,
+      });
+    }
+  }
+
+  return { results: results.slice(0, 8) };
 }
 
 export async function fetchWeatherDirect(lat, lon, meta = {}) {
@@ -729,4 +799,21 @@ export async function smartAskAi({ query, weatherContext, history }) {
     }
   }
   return askAiDirect(query, weatherContext);
+}
+
+export async function smartReverseGeocode(lat, lon) {
+  if (!isStaticHost()) {
+    try {
+      const res = await fetch(
+        `/api/reverse-geocode?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`
+      );
+      if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
+        const data = await res.json();
+        if (data?.name) return data;
+      }
+    } catch {
+      // Fall through to direct CORS reverse geocoder
+    }
+  }
+  return reverseGeocodeDirect(lat, lon);
 }

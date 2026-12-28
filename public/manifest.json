@@ -1,0 +1,19 @@
+{
+  "name": "Tej's Weather App",
+  "short_name": "Tej's Weather",
+  "description": "Interactive 3D weather models, live air quality & atmospheric telemetry, monomorphic UI, and AI web assistant.",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#e6e9ef",
+  "theme_color": "#16191f",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": ["weather", "utilities", "productivity"]
+}
